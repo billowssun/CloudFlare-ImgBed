@@ -57,11 +57,6 @@ jobs:
         env:
           UPSTREAM_SYNC_SSH_KEY: ${{ secrets.UPSTREAM_SYNC_SSH_KEY }}
         run: |
-          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ]; then
-            echo "Already up to date."
-            exit 0
-          fi
-
           if [ -z "$UPSTREAM_SYNC_SSH_KEY" ]; then
             echo "::error::UPSTREAM_SYNC_SSH_KEY is missing."
             exit 1
