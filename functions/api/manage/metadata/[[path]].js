@@ -1,10 +1,10 @@
-import { fileIdentity, exceedsKVLimit } from '../../../utils/metadata/fileUpdates.js';
+import { fileIdentity, exceedsMetadataLimit } from '../../../utils/metadata/fileUpdates.js';
 import { getAIConfig } from '../../../utils/ai/config.js';
-import { addFileToIndex } from '../../../utils/indexManager.js';
+import { fileSaves } from '../../../utils/database/fileChanges.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { buildFileMetadataForManagement } from '../../../utils/metadata/metadataView.js';
 import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
-import { buildExpiryMarkerKey, getExpiresAt, isExpired } from '../../../utils/fileExpiryHelpers.js';
+import { getExpiresAt, isExpired } from '../../../utils/fileExpiryHelpers.js';
 import { purgeCFCache } from '../../../utils/purgeCache.js';
 
 // CORS 跨域响应头
@@ -153,23 +153,17 @@ export async function onRequest(context) {
             }
         }
         const metadataToSave = cleanPersistedMetadata(updatedMetadata);
-        if (hasDescription && exceedsKVLimit(env, metadataToSave)) {
+        if (hasDescription && exceedsMetadataLimit(db, metadataToSave)) {
             return Response.json({ success: false, error: { code: 'METADATA_TOO_LARGE' } }, { status: 413, headers: corsHeaders });
         }
         const oldExpiresAt = getExpiresAt(fileData.metadata);
         const newExpiresAt = getExpiresAt(metadataToSave);
 
-        // 先保存新标记和记录，再移除旧标记，避免保存失败后文件失去清理入口。
-        await db.put(fileId, fileData.value, { metadata: metadataToSave });
-        if (hasExpiresAt && oldExpiresAt !== null && oldExpiresAt !== newExpiresAt &&
-            typeof db.listExpiredFiles !== 'function') {
-            try {
-                await db.delete(buildExpiryMarkerKey(oldExpiresAt, fileId));
-            } catch (error) {
-                // 文件修改已保存；残留标记由后续清理任务移除。
-                console.error('Failed to remove previous expiry marker:', error);
-            }
+        const changes = fileSaves(db);
+        if (!await changes.update(fileId, fileData, metadataToSave)) {
+            return Response.json({ success: false, error: { code: 'FILE_CHANGED' } }, { status: 409, headers: corsHeaders });
         }
+        waitUntil(changes.flush());
 
         // 到期时间提前（含永久改为有期限）时，清除配置了 API Token 的 CDN 缓存；
         // Worker 缓存在命中时校验，无需 Token
@@ -177,9 +171,6 @@ export async function onRequest(context) {
             const url = new URL(request.url);
             waitUntil(purgeCFCache(env, `https://${url.hostname}/file/${fileId}`));
         }
-
-        // 更新索引
-        waitUntil(addFileToIndex(context, fileId, metadataToSave));
 
         return new Response(JSON.stringify({
             success: true,

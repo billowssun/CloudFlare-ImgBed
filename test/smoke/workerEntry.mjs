@@ -1,11 +1,23 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { memoryDatabase } from '../helpers/loadFunction.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
+import { fileSaves } from '../../functions/utils/database/fileChanges.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 
 // Drive the generated Worker entry with the production loader: real routes,
 // middleware, Worker cache path and SQLite-backed D1. Only the Cache API and R2
 // are doubles.
 const worker = (await import('../../deploy/worker/index.js')).default;
+const { routes } = await import('../../deploy/worker/routes.js');
+for (const route of routes) {
+    const handlers = Object.keys(route.module).filter(name => name.startsWith('onRequest'));
+    assert.ok(handlers.length, route.path);
+    for (const name of handlers) {
+        const chain = [route.module[name]].flat();
+        assert.ok(chain.length && chain.every(fn => typeof fn === 'function'), route.path);
+    }
+}
 
 const HOUR = 60 * 60 * 1000;
 const entries = new Map();
@@ -17,10 +29,13 @@ globalThis.caches = { default: {
 
 const sqlite = new SqliteD1(':memory:');
 sqlite.exec(await readFile(new URL('../../database/init.sql', import.meta.url), 'utf8'));
+sqlite.exec('DELETE FROM file_summary_state');
 const objects = new Map();
 const env = {
-    img_d1: sqlite,
+    // 只暴露 Worker 的 D1 接口，不继承本地服务的启动和调度策略。
+    img_d1: { prepare: sqlite.prepare.bind(sqlite), applySchemaBatch: sqlite.applySchemaBatch.bind(sqlite) },
     img_r2: {
+        async put(id, file) { objects.set(id, await file.arrayBuffer()); },
         async head(id) { return objects.has(id) ? { size: 1, writeHttpMetadata() {} } : null; },
         async get(id) { return objects.has(id) ? { body: new Response(objects.get(id)).body, size: 1, writeHttpMetadata() {} } : null; },
         async delete(id) { objects.delete(id); },
@@ -33,9 +48,9 @@ async function setFile(id, metadata) {
     objects.set(id, 'x');
 }
 
-async function call(path, method = 'GET', headers = {}) {
+async function call(path, method = 'GET', headers = {}, body) {
     const tasks = [];
-    const response = await worker.fetch(new Request(`https://img.test${path}`, { method, headers }), env, {
+    const response = await worker.fetch(new Request(`https://img.test${path}`, { method, headers, body }), env, {
         waitUntil: promise => tasks.push(promise),
     });
     await Promise.all(tasks);
@@ -47,6 +62,54 @@ async function call(path, method = 'GET', headers = {}) {
 // Responses outside the route middleware must also carry the project headers.
 assert.equal((await call('/missing')).status, 404);
 assert.equal((await call('/api/auth/adminLogin')).status, 405);
+// Old records remain readable and new uploads use the current format before the first admin visit.
+await setFile('legacy.png', { TimeStamp: 1 });
+assert.equal(await (await call('/file/legacy.png')).text(), 'x');
+assert.equal((await call('/api/userConfig')).status, 200);
+const upload = new FormData();
+upload.set('file', new File(['z'], 'new.png', { type: 'image/png' }));
+const uploaded = await call('/upload?uploadChannel=cfr2&uploadNameType=origin&autoRetry=false', 'POST', {}, upload);
+assert.equal(uploaded.status, 200, await uploaded.text());
+assert.equal(await (await call('/file/new.png')).text(), 'z');
+assert.ok(await sqlite.prepare("SELECT timestamp FROM files WHERE id='new.png'").first('timestamp'));
+env.BASIC_USER = 'test-admin';
+env.BASIC_PASS = 'test-password';
+assert.equal((await call('/api/manage/list')).status, 401);
+const securityKey = 'manage@sysConfig@security';
+await getDatabase(env).put(securityKey, JSON.stringify({
+    apiTokens: { tokens: { test: { token: 'test-list', permissions: ['list'] } } },
+}));
+assert.equal((await call('/api/manage/list', 'GET', { Authorization: 'Bearer test-list' })).status, 200);
+await getDatabase(env).delete(securityKey);
+delete env.BASIC_USER;
+delete env.BASIC_PASS;
+const databaseStatus = '/api/manage/list?action=database-status';
+const retry = '/api/manage/list?action=database-retry';
+assert.equal((await call(databaseStatus, 'POST')).status, 405);
+assert.equal((await call(retry)).status, 405);
+assert.equal(await sqlite.prepare('SELECT id FROM database_migrations').first(), null);
+assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.png'").first('timestamp'), null);
+const overview = await (await call('/api/manage/list?action=info')).json();
+assert.equal(overview.totalFiles, 2);
+assert.equal(overview.database.status, 'pending');
+assert.equal(overview.database.version, '2.8.3-2');
+assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.png'").first('timestamp'), 1);
+const checkpoint = JSON.parse(await sqlite.prepare("SELECT state FROM database_migrations WHERE id='fileQueries'").first('state'));
+assert.equal(checkpoint.status, 'ready');
+assert.equal(checkpoint.version, '2.8.3');
+assert.equal(checkpoint.processed, 1);
+entries.clear();
+// The first three batches covered the old file, initial summaries and file status.
+// Polling reports the remaining task before scheduling it in the background.
+const remaining = await (await call(databaseStatus)).json();
+assert.equal(remaining.database.task, 'uploadIPs');
+assert.equal(remaining.database.status, 'pending');
+assert.equal(remaining.database.version, overview.database.version);
+const details = await (await call(databaseStatus)).json();
+assert.equal(details.database.status, 'ready');
+assert.equal(details.database.type, 'D1');
+assert.equal(details.database.version, overview.database.version);
+assert.deepEqual(await (await call(retry, 'POST')).json(), details);
 env.ASSETS = { fetch: async () => new Response('body { color: red; }', {
     headers: { 'Content-Type': 'text/css', 'Cache-Control': 'public, max-age=3600' },
 }) };
@@ -125,5 +188,28 @@ await worker.scheduled({}, env, { waitUntil: promise => tasks.push(promise) });
 await Promise.all(tasks);
 assert.equal(objects.has('old.png'), false);
 assert.equal(await sqlite.prepare('SELECT id FROM files WHERE id = ?').bind('old.png').first(), null);
+
+// A single trigger cleans expired objects and publishes the resulting KV index.
+const kv = memoryDatabase();
+const kvEnv = { img_url: kv, img_r2: env.img_r2 };
+const store = getDatabase(kvEnv);
+const old = { Channel: 'CloudflareR2', TimeStamp: 1, ExpiresAt: Date.now() - HOUR };
+await store.put('expired.png', '', { metadata: old });
+objects.set('expired.png', 'x');
+await store.index.rebuild();
+const saves = fileSaves(store);
+await saves.save('photo.jpg', '', { TimeStamp: 2 });
+await saves.flush();
+const scheduled = () => {
+    const pending = [];
+    worker.scheduled({}, kvEnv, { waitUntil: promise => pending.push(promise) });
+    return Promise.all(pending);
+};
+await scheduled();
+assert.equal(objects.has('expired.png'), false);
+const manifest = JSON.parse(await kv.get('manage@index@meta'));
+assert.equal(manifest.totalCount, 1);
+assert.equal(JSON.parse(await kv.get(manifest.keys[0]))[0].id, 'photo.jpg');
+assert.equal(Object.keys(manifest.applied).length, 2);
 
 console.log('Worker entry passed: response headers, cache check, ETag revalidation and scheduled cleanup');
